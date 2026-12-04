@@ -18,6 +18,7 @@
 #include <Preferences.h>
 #include <PubSubClient.h>
 #include <WiFi.h>
+#include <HTTPClient.h>
 #include <esp_task_wdt.h>
 #include <time.h>
 
@@ -25,6 +26,7 @@
 
 #include "config.h"
 #include "hmi.h"
+#include "face_photo.h"
 #include "lgfx_4848s040_reference.h"
 #include "datalog.h"
 #include "storage.h"
@@ -694,6 +696,262 @@ void netTask(void*) {
 
 // ===================== console task =====================
 
+QueueHandle_t g_faceRequestQ = nullptr;
+QueueHandle_t g_faceResultQ = nullptr;
+
+uint16_t* downloadFacePhoto() {
+    if (WiFi.status() != WL_CONNECTED) {
+        return nullptr;
+    }
+
+    WiFiClient client;
+    HTTPClient http;
+
+    const char* url =
+        "http://172.20.10.3:8000/Hien_latest.jpg";
+
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
+
+    if (!http.begin(client, url)) {
+        return nullptr;
+    }
+
+    int code = http.GET();
+    int size = http.getSize();
+
+    Serial.printf("[FACE PHOTO] HTTP: %d\n", code);
+
+    if (code != HTTP_CODE_OK ||
+        size <= 0 ||
+        size > 100 * 1024) {
+
+        http.end();
+        return nullptr;
+    }
+
+    uint8_t* jpeg = (uint8_t*)ps_malloc(size);
+
+    if (!jpeg) {
+        http.end();
+        return nullptr;
+    }
+
+    WiFiClient* stream = http.getStreamPtr();
+
+    size_t received = stream->readBytes(jpeg, size);
+
+    http.end();
+
+    if (received != (size_t)size ||
+        received < 4 ||
+        jpeg[0] != 0xFF ||
+        jpeg[1] != 0xD8 ||
+        jpeg[received - 2] != 0xFF ||
+        jpeg[received - 1] != 0xD9) {
+
+        free(jpeg);
+        return nullptr;
+    }
+
+    LGFX_Sprite spr;
+
+    spr.setPsram(true);
+    spr.setColorDepth(16);
+
+    constexpr uint32_t count =
+        facephoto::WIDTH * facephoto::HEIGHT;
+
+    if (!spr.createSprite(
+            facephoto::WIDTH,
+            facephoto::HEIGHT)) {
+
+        free(jpeg);
+        return nullptr;
+    }
+
+    spr.fillScreen(TFT_BLACK);
+
+    bool decoded = spr.drawJpg(
+        jpeg,
+        received,
+        0,
+        0
+    );
+
+    free(jpeg);
+
+    uint16_t* pixels = nullptr;
+
+    if (decoded) {
+        pixels = (uint16_t*)ps_malloc(
+            count * sizeof(uint16_t)
+        );
+
+        if (pixels) {
+            uint16_t* src =
+                static_cast<uint16_t*>(spr.getBuffer());
+
+            for (uint32_t i = 0; i < count; i++) {
+                pixels[i] = __builtin_bswap16(src[i]);
+            }
+
+            Serial.println("[FACE PHOTO] RGB565 ready");
+        }
+    }
+
+    spr.deleteSprite();
+
+    return pixels;
+}
+
+void facePhotoTask(void*) {
+    for (;;) {
+        uint32_t requestId;
+
+        if (xQueueReceive(
+                g_faceRequestQ,
+                &requestId,
+                portMAX_DELAY) == pdTRUE) {
+
+            facephoto::Result result{};
+
+            result.requestId = requestId;
+            result.pixels = downloadFacePhoto();
+
+            xQueueSend(
+                g_faceResultQ,
+                &result,
+                portMAX_DELAY
+            );
+        }
+    }
+}
+
+void testFaceHttp() {
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("[FACE HTTP] Wi-Fi not connected");
+        return;
+    }
+
+    WiFiClient client;
+    HTTPClient http;
+
+    const char* url =
+        "http://172.20.10.3:8000/Hien_latest.jpg";
+
+    http.setConnectTimeout(3000);
+    http.setTimeout(3000);
+
+    if (!http.begin(client, url)) {
+        Serial.println("[FACE HTTP] Begin failed");
+        return;
+    }
+
+    int httpCode = http.GET();
+
+    Serial.printf("[FACE HTTP] Status: %d\n", httpCode);
+
+    if (httpCode == HTTP_CODE_OK) {
+        int size = http.getSize();
+
+        Serial.printf("[FACE HTTP] JPEG size: %d bytes\n", size);
+
+        // Kiem tra kich thuoc anh
+        if (size <= 0 || size > 100 * 1024) {
+            Serial.println("[FACE HTTP] Invalid image size");
+            http.end();
+            return;
+        }
+
+        // Cap phat bo nho trong PSRAM
+        uint8_t* buffer = (uint8_t*)ps_malloc(size);
+
+        if (!buffer) {
+            Serial.println("[FACE HTTP] PSRAM allocation failed");
+            http.end();
+            return;
+        }
+
+        WiFiClient* stream = http.getStreamPtr();
+
+        size_t received = stream->readBytes(buffer, size);
+
+        Serial.printf(
+            "[FACE HTTP] Received: %u / %d bytes\n",
+            (unsigned int)received,
+            size
+        );
+
+        // Kiem tra dau va cuoi file JPEG
+        if (received == (size_t)size &&
+            received >= 4 &&
+            buffer[0] == 0xFF &&
+            buffer[1] == 0xD8 &&
+            buffer[received - 2] == 0xFF &&
+            buffer[received - 1] == 0xD9) {
+
+            Serial.println("[FACE HTTP] JPEG download OK");
+
+            // Giai ma JPEG sang RGB565
+            LGFX_Sprite spr;
+
+            spr.setPsram(true);
+            spr.setColorDepth(16);
+
+            if (!spr.createSprite(240, 240)) {
+                Serial.println("[FACE JPEG] Sprite allocation failed");
+            } else {
+                spr.fillScreen(TFT_BLACK);
+
+                uint32_t start = millis();
+
+                bool decoded = spr.drawJpg(
+                    buffer,
+                    received,
+                    0,
+                    0
+                );
+
+                if (decoded) {
+                    uint16_t* pixels =
+                        static_cast<uint16_t*>(spr.getBuffer());
+
+                    // Chuyen byte order tu LovyanGFX sang LVGL
+                    for (uint32_t i = 0; i < 240 * 240; i++) {
+                        pixels[i] = __builtin_bswap16(pixels[i]);
+                    }
+
+                    Serial.println("[FACE JPEG] Decode OK");
+
+                    Serial.printf(
+                        "[FACE JPEG] RGB565 size: %u bytes\n",
+                        240u * 240u * 2u
+                    );
+
+                    Serial.printf(
+                        "[FACE JPEG] Decode time: %lu ms\n",
+                        (unsigned long)(millis() - start)
+                    );
+                } else {
+                    Serial.println("[FACE JPEG] Decode failed");
+                }
+
+                spr.deleteSprite();
+            }
+
+        } else {
+            Serial.println("[FACE HTTP] Invalid or incomplete JPEG");
+        }
+
+        free(buffer);
+    } else {
+        Serial.printf("[FACE HTTP] GET failed: %d\n", httpCode);
+    }
+
+    http.end();
+}
+
 void printTasks() {
     static const char* const names[] = {"ui", "app", "net", "devices", "storage", "console"};
     Serial.printf("heap %u KB (min %u KB), psram free %u KB\n", ESP.getFreeHeap() / 1024,
@@ -741,6 +999,8 @@ void consoleTask(void*) {
                 storage::requestRestore();
             } else if (strcmp(line, "history save") == 0) {
                 storage::requestHistorySave();
+            } else if (strcmp(line, "facehttp") == 0) {
+                testFaceHttp();
             } else if (strcmp(line, "info") == 0 || strcmp(line, "tasks") == 0) {
                 printTasks();
             } else if (strncmp(line, "toggle ", 7) == 0) {
@@ -890,6 +1150,28 @@ uint8_t deviceList(hmi::DeviceInfo* out) {
 
 }  // namespace
 
+namespace facephoto {
+
+bool request(uint32_t requestId) {
+    return g_faceRequestQ &&
+           xQueueSend(
+               g_faceRequestQ,
+               &requestId,
+               0
+           ) == pdTRUE;
+}
+
+bool poll(Result& result) {
+    return g_faceResultQ &&
+           xQueueReceive(
+               g_faceResultQ,
+               &result,
+               0
+           ) == pdTRUE;
+}
+
+}
+
 void setup() {
     Serial.begin(SERIAL_BAUDRATE);
     delay(100);
@@ -935,6 +1217,42 @@ void setup() {
 
     g_appQ = xQueueCreate(16, sizeof(AppMsg));
     g_netQ = xQueueCreate(4, sizeof(NetMsg));
+
+    g_faceRequestQ = xQueueCreate(
+        1,
+        sizeof(uint32_t)
+    );
+
+    g_faceResultQ = xQueueCreate(
+        1,
+        sizeof(facephoto::Result)
+    );
+
+    if (g_faceRequestQ && g_faceResultQ) {
+        if (xTaskCreatePinnedToCore(
+                facePhotoTask,
+                "face_photo",
+                8 * 1024,
+                nullptr,
+                1,
+                nullptr,
+                0) != pdPASS) {
+
+            vQueueDelete(g_faceRequestQ);
+            vQueueDelete(g_faceResultQ);
+
+            g_faceRequestQ = nullptr;
+            g_faceResultQ = nullptr;
+
+            Serial.println("[FACE PHOTO] Task creation failed");
+        }
+    } else {
+        if (g_faceRequestQ) vQueueDelete(g_faceRequestQ);
+        if (g_faceResultQ) vQueueDelete(g_faceResultQ);
+
+        g_faceRequestQ = nullptr;
+        g_faceResultQ = nullptr;
+    }
 
     hmi::Callbacks cb;
     cb.relayToggle = onRelayToggle;

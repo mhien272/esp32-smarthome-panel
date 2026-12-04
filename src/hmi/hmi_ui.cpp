@@ -17,6 +17,7 @@ extern "C" {
 #include <stdio.h>
 
 #include "hmi.h"
+#include "face_photo.h"
 #include "hmi_model.h"
 #include "hmi_port.h"
 #include "hmi_theme.h"
@@ -352,6 +353,219 @@ void buildNav(lv_obj_t* scr) {
     setChecked(ui.navBtn[0], true);
 }
 
+static lv_obj_t* s_faceDetail = nullptr;
+static lv_obj_t* s_faceImageArea = nullptr;
+static lv_obj_t* s_facePlaceholder = nullptr;
+
+static uint16_t* s_facePixels = nullptr;
+
+static lv_image_dsc_t s_faceImageDsc{};
+
+static uint32_t s_faceRequestId = 0;
+
+void updateFacePhoto() {
+    // Giai phong anh sau khi cua so da bi xoa
+    if (!s_faceDetail && s_facePixels) {
+        lv_image_cache_drop(&s_faceImageDsc);
+
+        free(s_facePixels);
+        s_facePixels = nullptr;
+
+        s_faceImageDsc = {};
+    }
+
+    facephoto::Result result{};
+
+    if (!facephoto::poll(result)) {
+        return;
+    }
+
+    // Bo ket qua cu hoac cua so da dong
+    if (!s_faceDetail ||
+        result.requestId != s_faceRequestId) {
+
+        free(result.pixels);
+        return;
+    }
+
+    if (!result.pixels) {
+        lv_label_set_text(
+            s_facePlaceholder,
+            "Không tải được ảnh"
+        );
+
+        return;
+    }
+
+    s_facePixels = result.pixels;
+
+    s_faceImageDsc = {};
+
+    s_faceImageDsc.header.magic =
+        LV_IMAGE_HEADER_MAGIC;
+
+    s_faceImageDsc.header.cf =
+        LV_COLOR_FORMAT_RGB565;
+
+    s_faceImageDsc.header.w =
+        facephoto::WIDTH;
+
+    s_faceImageDsc.header.h =
+        facephoto::HEIGHT;
+
+    s_faceImageDsc.header.stride =
+        facephoto::WIDTH * 2;
+
+    s_faceImageDsc.data_size =
+        facephoto::WIDTH *
+        facephoto::HEIGHT * 2;
+
+    s_faceImageDsc.data =
+        reinterpret_cast<const uint8_t*>(
+            s_facePixels
+        );
+
+    lv_obj_add_flag(
+        s_facePlaceholder,
+        LV_OBJ_FLAG_HIDDEN
+    );
+
+    lv_obj_t* img = lv_image_create(s_faceImageArea);
+
+    lv_image_set_src(img, &s_faceImageDsc);
+
+    lv_obj_center(img);
+
+    Serial.println("[FACE UI] Photo displayed");
+}
+
+void openFaceDetail() {
+    
+    if (s_faceDetail) return;
+
+    updateFacePhoto();
+
+    lv_obj_t* panel = box(lv_screen_active());
+
+    s_faceDetail = panel;
+
+    lv_obj_add_event_cb(
+        panel,
+        [](lv_event_t*) {
+            s_faceDetail = nullptr;
+            s_faceImageArea = nullptr;
+            s_facePlaceholder = nullptr;
+        },
+        LV_EVENT_DELETE,
+        nullptr
+    );
+
+    lv_obj_set_size(panel, 440, 440);
+    lv_obj_center(panel);
+
+    lv_obj_set_style_bg_color(panel, surface(), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(panel, 16, 0);
+    lv_obj_set_style_border_width(panel, 2, 0);
+    lv_obj_set_style_border_color(panel, accent(), 0);
+    lv_obj_set_style_pad_all(panel, 16, 0);
+
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Tieu de
+    lv_obj_t* heading = label(
+        panel,
+        &hmi_font_16_sb,
+        text(),
+        "Chi tiết nhận diện"
+    );
+
+    lv_obj_align(heading, LV_ALIGN_TOP_MID, 0, 0);
+
+    // Khung hien thi anh
+    lv_obj_t* imageArea = box(panel);
+    s_faceImageArea = imageArea;
+
+    lv_obj_set_style_pad_all(imageArea, 0, 0);
+    lv_obj_remove_flag(imageArea, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(imageArea, 240, 240);
+    lv_obj_align(imageArea, LV_ALIGN_TOP_MID, 0, 42);
+
+    lv_obj_set_style_border_width(imageArea, 1, 0);
+    lv_obj_set_style_border_color(imageArea, muted(), 0);
+    lv_obj_set_style_radius(imageArea, 12, 0);
+
+    lv_obj_t* placeholder = label(
+        imageArea,
+        &hmi_font_14_m,
+        muted(),
+        "Đang tải ảnh..."
+    );
+
+    lv_obj_center(placeholder);
+    s_facePlaceholder = placeholder;
+
+    // Ten nguoi vua nhan dien
+    lv_obj_t* person = label(
+        panel,
+        &hmi_font_16_sb,
+        text(),
+        lv_label_get_text(ui.faceName)
+    );
+
+    lv_obj_align(person, LV_ALIGN_TOP_MID, 0, 298);
+
+    // Diem nhan dien
+    lv_obj_t* score = label(
+        panel,
+        &hmi_font_13_r,
+        muted(),
+        lv_label_get_text(ui.faceScore)
+    );
+
+    lv_obj_align(score, LV_ALIGN_TOP_MID, 0, 326);
+
+    // Nut dong
+    lv_obj_t* closeBtn = lv_button_create(panel);
+
+    lv_obj_set_size(closeBtn, 160, 44);
+    lv_obj_align(closeBtn, LV_ALIGN_BOTTOM_MID, 0, 0);
+
+    lv_obj_set_style_bg_color(closeBtn, accent(), 0);
+
+    lv_obj_t* closeText = lv_label_create(closeBtn);
+    lv_label_set_text(closeText, "Đóng");
+    lv_obj_center(closeText);
+
+    lv_obj_add_event_cb(
+        closeBtn,
+        [](lv_event_t* e) {
+            lv_obj_t* detail = static_cast<lv_obj_t*>(
+                lv_event_get_user_data(e)
+            );
+
+            lv_obj_delete_async(detail);
+        },
+        LV_EVENT_CLICKED,
+        panel
+    );
+
+    lv_obj_add_flag(ui.faceCard, LV_OBJ_FLAG_HIDDEN);
+
+    Serial.println("[FACE UI] Detail opened");
+
+    s_faceRequestId++;
+
+    if (!facephoto::request(s_faceRequestId)) {
+        lv_label_set_text(
+            s_facePlaceholder,
+            "Không thể tải ảnh"
+        );
+    }
+
+}
+
 void buildFaceNotification(lv_obj_t* scr) {
     // Thẻ thông báo nằm trên màn hình chính
     ui.faceCard = box(scr);
@@ -369,16 +583,25 @@ void buildFaceNotification(lv_obj_t* scr) {
 
     lv_obj_set_style_pad_all(ui.faceCard, 16, 0);
 
-    // Không chặn cảm ứng phía dưới
-    lv_obj_remove_flag(ui.faceCard, LV_OBJ_FLAG_CLICKABLE);
+    // Cho phep nhan thong bao
+    lv_obj_add_flag(ui.faceCard, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(ui.faceCard, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_add_event_cb(
+        ui.faceCard,
+        [](lv_event_t*) {
+            openFaceDetail();
+        },
+        LV_EVENT_CLICKED,
+        nullptr
+    );
 
     // Tiêu đề
     lv_obj_t* title = label(
         ui.faceCard,
         &hmi_font_12_sb,
         accent(),
-        "FACE DETECTION"
+        "FACE DETECTION - NHẤN XEM ẢNH"
     );
     lv_obj_set_pos(title, 0, 0);
 
@@ -3174,6 +3397,8 @@ void serveRequests() {
 }
 
 void tick() {
+    updateFacePhoto();
+    
     uint32_t d;
     {
         ModelLock lock;
