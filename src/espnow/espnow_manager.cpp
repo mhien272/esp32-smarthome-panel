@@ -73,17 +73,28 @@ bool begin() {
 
     uint8_t channel = WiFi.channel();
 
-    Serial.printf(
-        "[ESP-NOW] Current Wi-Fi channel: %u\n",
-        channel
-    );
+    static bool mismatchLogged = false;
 
     if (channel != ESPNOW_CHANNEL) {
-        Serial.println(
-            "[ESP-NOW] Channel mismatch with Slaves"
-        );
+        if (!mismatchLogged) {
+            Serial.printf(
+                "[ESP-NOW] Current Wi-Fi channel: %u\n",
+                channel
+            );
+
+            Serial.printf(
+                "[ESP-NOW] Channel mismatch: Wi-Fi=%u, Slaves=%u\n",
+                channel,
+                ESPNOW_CHANNEL
+            );
+
+            mismatchLogged = true;
+        }
+
         return false;
     }
+
+    mismatchLogged = false;
 
     if (esp_now_init() != ESP_OK) {
         return false;
