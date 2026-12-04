@@ -1,0 +1,20 @@
+# Build output
+/build/
+*.exe
+*.o
+
+# AI models
+/models/
+
+# Private biometric data
+/known_faces/
+/captures/
+
+# Temporary files
+/http_test/
+*.log
+
+# Credentials
+.env
+.env.*
+!.env.example
